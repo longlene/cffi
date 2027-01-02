@@ -16,6 +16,11 @@
 %%   t_with_alloc      — with_alloc/2,3 scope management
 %%   t_callback        — C→Erlang callback via cffi_callback (qsort)
 %%   t_varargs         — cffi:call_va/5 with snprintf
+%%   t_bounds          — accesses outside an allocation fail as errors
+%%   t_use_after_free  — derived pointers see free/1 and keep their root alive
+%%   t_callback_return_badarg — callback_return refuses anything but a call
+%%   t_callback_after_free    — a freed callback returns 0, C isn't blocked
+%%   t_callback_server_dies   — the server dying mid-call releases C
 
 -module(cffi_nif_SUITE).
 -compile([export_all, nowarn_export_all]).
@@ -25,7 +30,9 @@ all() ->
     [t_load, t_call_math, t_call_void, t_alloc_rw,
      t_ptr_null, t_read_write_bytes,
      t_typedef, t_enum, t_struct, t_union, t_nested_struct,
-     t_array, t_with_alloc, t_callback, t_varargs].
+     t_array, t_with_alloc, t_callback, t_varargs,
+     t_bounds, t_use_after_free, t_callback_return_badarg,
+     t_callback_after_free, t_callback_server_dies].
 
 init_per_suite(Config) -> Config.
 end_per_suite(_Config) -> ok.
@@ -300,6 +307,108 @@ t_varargs(_Config) ->
     <<"1+2=3">> = trim_nul(cffi:read_bytes(Buf, 6)),
 
     cffi:free(Buf).
+
+%% -------------------------------------------------------------------------
+%% t_bounds — every access is checked against the allocation's size
+%% -------------------------------------------------------------------------
+
+t_bounds(_Config) ->
+    P = cffi:alloc(16),
+    {error, out_of_bounds} = cffi:write_bytes(P, binary:copy(<<"A">>, 17)),
+    ok = cffi:write_bytes(P, binary:copy(<<"A">>, 16)),
+    {error, out_of_bounds} = cffi:read_bytes(P, 17),
+    16 = byte_size(cffi:read_bytes(P, 16)),
+    %% No NUL inside the allocation: the string would run past its end
+    {error, out_of_bounds} = cffi:read(P, string),
+    P12 = cffi:ptr_add(P, 12),
+    {error, out_of_bounds} = cffi:read(P12, int64),
+    {error, out_of_bounds} = cffi:write(P12, int64, 1),
+    ok = cffi:write(P12, int32, 7),
+    7 = cffi:read(P12, int32),
+    {error, out_of_bounds} = cffi:read(cffi:ptr_add(P, 16), int8),
+    {error, out_of_bounds} = cffi:read(cffi:ptr_add(P, -1), int8),
+    {error, out_of_bounds} = cffi:read_bytes(cffi:ptr_add(P, 8), 9),
+    {error, buffer_overflow} = cffi:write(P12, string, <<"abcd">>),
+    ok = cffi:write(P12, string, <<"abc">>),
+    <<"abc">> = cffi:read(P12, string),
+    %% Array and struct helpers go through the same checks
+    {error, out_of_bounds} = cffi:array_read(P, int32, 4),
+    ok = cffi:free(P).
+
+%% -------------------------------------------------------------------------
+%% t_use_after_free — a pointer derived with ptr_add shares its root's fate
+%% -------------------------------------------------------------------------
+
+t_use_after_free(_Config) ->
+    {ok, Libc} = cffi:load(libname(libc)),
+    P = cffi:alloc(16),
+    Q = cffi:ptr_add(P, 8),
+    ok = cffi:write(Q, int64, 42),
+    ok = cffi:free(P),
+    {error, freed} = cffi:read(Q, int64),
+    {error, freed} = cffi:write(Q, int64, 1),
+    {error, freed} = cffi:read_bytes(Q, 1),
+    {error, freed} = cffi:read(P, int64),
+    {error, freed} = cffi:free(P),
+    {error, not_owner} = cffi:free(cffi:ptr_add(cffi:alloc(8), 0)),
+    %% A freed pointer is not passed to C
+    {error, {bad_type, _}} = cffi:call(Libc, "strlen", uint64, [{pointer, Q}]),
+    %% Only the derived pointer survives: it keeps the allocation alive
+    R = derived_only(),
+    erlang:garbage_collect(),
+    123 = cffi:read(R, int32).
+
+derived_only() ->
+    P = cffi:alloc(8),
+    ok = cffi:write(P, int32, 123),
+    cffi:ptr_add(P, 0).
+
+%% -------------------------------------------------------------------------
+%% t_callback_return_badarg — an integer is not a callback call
+%% -------------------------------------------------------------------------
+
+t_callback_return_badarg(_Config) ->
+    badarg = raised(fun() -> cffi_nif:callback_return(12345, 0) end),
+    Ptr = cffi:alloc(8),
+    badarg = raised(fun() -> cffi_nif:callback_return(Ptr, 0) end).
+
+raised(F) ->
+    try F() of R -> {returned, R} catch error:E -> E end.
+
+%% -------------------------------------------------------------------------
+%% t_callback_after_free — C calling a freed callback gets 0 at once
+%% -------------------------------------------------------------------------
+
+t_callback_after_free(_Config) ->
+    {ok, Cb} = cffi_callback:new(int32, [pointer, pointer], fun(_, _) -> 1 end),
+    ok = cffi_callback:free(Cb),
+    timer:sleep(50),
+    ok = qsort_within(Cb, 5000).
+
+%% -------------------------------------------------------------------------
+%% t_callback_server_dies — the server dying mid-call releases the C caller
+%% -------------------------------------------------------------------------
+
+t_callback_server_dies(_Config) ->
+    {ok, Cb} = cffi_callback:new(int32, [pointer, pointer],
+                   fun(_, _) -> exit(self(), kill) end),
+    %% The server is linked to us: don't die with it
+    process_flag(trap_exit, true),
+    ok = qsort_within(Cb, 5000).
+
+qsort_within(Cb, Timeout) ->
+    {ok, Libc} = cffi:load(libname(libc)),
+    Arr = cffi:alloc_type(int32, 3),
+    Self = self(),
+    Pid = spawn(fun() ->
+        Self ! {qsort, self(),
+                cffi:call(Libc, "qsort", void,
+                          [{pointer, Arr}, {uint64, 3}, {uint64, 4},
+                           {pointer, cffi_callback:func_ptr(Cb)}])}
+    end),
+    receive {qsort, Pid, {ok, ok}} -> ok
+    after Timeout -> ct:fail(qsort_blocked)
+    end.
 
 %% -------------------------------------------------------------------------
 %% Helpers

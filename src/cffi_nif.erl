@@ -42,4 +42,4 @@ ptr_null()                   -> erlang:nif_error(not_loaded).
 ptr_is_null(_Ptr)            -> erlang:nif_error(not_loaded).
 type_size(_Type)             -> erlang:nif_error(not_loaded).
 callback_new(_Ret,_Args,_Pid)-> erlang:nif_error(not_loaded).
-callback_return(_CbId,_Ret)  -> erlang:nif_error(not_loaded).
+callback_return(_Call,_Ret)  -> erlang:nif_error(not_loaded).

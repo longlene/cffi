@@ -42,11 +42,15 @@
  * A crash (SIGSEGV etc.) terminates this process only — the BEAM VM survives.
  */
 
+/* F_DUPFD_CLOEXEC is POSIX.1-2008; -std=c11 hides it without this. */
+#define _POSIX_C_SOURCE 200809L
+
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <ffi.h>
 #include <dlfcn.h>
 
@@ -84,12 +88,36 @@
 
 /* =========================================================
  * I/O helpers
+ *
+ * The protocol runs on private copies of the stdin/stdout the VM gave us.
+ * The library's own fd 0 reads /dev/null and its fd 1 goes to stderr, so
+ * nothing it reads or prints can break the framing.
  * ========================================================= */
+
+static int g_in = 0, g_out = 1;
+
+static int private_fd(int fd) {
+    int copy = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    if (copy < 0) _exit(1);
+    return copy;
+}
+
+static void redirect_stdio(void) {
+    g_in  = private_fd(0);
+    g_out = private_fd(1);
+    int null_fd = open("/dev/null", O_RDWR);
+    if (null_fd >= 0) dup2(null_fd, 0);
+    /* Library output goes where the VM's stderr goes, or nowhere. */
+    if (fcntl(2, F_GETFD) < 0 || dup2(2, 1) < 0) {
+        if (null_fd >= 0) dup2(null_fd, 1);
+    }
+    if (null_fd > 2) close(null_fd);
+}
 
 static int read_exact(void *buf, size_t n) {
     size_t done = 0;
     while (done < n) {
-        ssize_t r = read(0, (char *)buf + done, n - done);
+        ssize_t r = read(g_in, (char *)buf + done, n - done);
         if (r <= 0) return 0;
         done += (size_t)r;
     }
@@ -99,7 +127,7 @@ static int read_exact(void *buf, size_t n) {
 static void write_exact(const void *buf, size_t n) {
     size_t done = 0;
     while (done < n) {
-        ssize_t r = write(1, (const char *)buf + done, n - done);
+        ssize_t r = write(g_out, (const char *)buf + done, n - done);
         if (r <= 0) _exit(1);
         done += (size_t)r;
     }
@@ -525,8 +553,7 @@ static void op_write_bytes(uint32_t seq, rbuf *r) {
  * ========================================================= */
 
 int main(void) {
-    /* Binary I/O: avoid any buffering on stdio */
-    close(2);  /* close stderr so C library errors don't leak to Erlang */
+    redirect_stdio();
 
     for (;;) {
         /* Read 4-byte big-endian frame length */

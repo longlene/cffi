@@ -9,7 +9,7 @@ Inspired by Common Lisp's CFFI and Python's `ctypes`/`cffi`.
 
 ## Features
 
-- **ABI mode (NIF)** — zero-copy calls via libffi in a NIF; fastest path
+- **ABI mode (NIF)** — direct calls via libffi in a NIF; fastest path
 - **Port safe mode** — C code runs in a separate OS process; a crash cannot
   kill the BEAM VM
 - **Rich type system** — structs, unions, enums, typedefs, arrays, nested types
@@ -112,6 +112,14 @@ Result = cffi:with_alloc(Bytes, fun(Ptr) -> ... end).
 Result = cffi:with_alloc(TypeAtom, Count, fun(Ptr) -> ... end).
 ```
 
+Memory from `alloc` knows its size. Every read and write through it, or
+through a pointer derived from it with `ptr_add`, `field_ptr` or
+`array_ptr`, is checked: an access past the end returns
+`{error, out_of_bounds}`, and one after `free/1` returns `{error, freed}`,
+instead of touching memory it doesn't own. A derived pointer keeps its
+allocation alive. Pointers that come from C (return values, pointers read
+from memory) have no known size and are not checked.
+
 ### Type system (`cffi_type` / `cffi`)
 
 ```erlang
@@ -181,9 +189,11 @@ cffi:free(Arr).
 ```
 
 **Notes:**
-- Each closure instance is not re-entrant (do not invoke it from two C threads simultaneously).
+- One Erlang process runs the fun, so calls from several C threads are answered one at a time.
 - The callback server process is linked to the spawning process; it dies when the spawning process dies.
 - Errors in the Erlang fun are caught; the C call continues with return value `0`.
+- After `cffi_callback:free/1`, or once the server has died, C calling the closure gets `0` at once. The closure itself lives until its handle and function pointer are both garbage: C must not call it after that.
+- The fun must not make a C call that calls back into the same closure: the server is busy running the fun and can't answer.
 
 ### Port safe mode (`cffi_port`)
 
@@ -213,6 +223,11 @@ ok = cffi_port:close(Lib).
 | Crash safety | C crash kills VM | C crash kills subprocess only |
 | Speed | Fast (in-process) | Slower (inter-process RPC) |
 | Pointers | NIF resource (`reference()`) | `{port_ptr, Pid, Addr}` tuple |
+| Bounds checks | Yes, for memory from `alloc` | No: a bad pointer crashes the subprocess |
+
+The library's server process stops when the process that called
+`cffi_port:load/1` exits. Anything the library prints to stdout goes to the
+VM's stderr; it can't reach the protocol stream.
 | `alloc` | `cffi:alloc(Bytes)` | `cffi_port:alloc(Lib, Bytes)` |
 | Callbacks | `cffi_callback:new/3` | Not supported |
 
@@ -277,8 +292,8 @@ rebar3 ct
 
 | Suite | Cases | Coverage |
 |-------|-------|----------|
-| `cffi_nif_SUITE` | 15 | load, call, void return, all primitive types, ptr arithmetic, bytes I/O, typedef, enum, struct, union, nested struct, arrays, scoped alloc, callbacks, varargs |
-| `cffi_port_SUITE` | 6 | load/close, call, alloc/rw, struct via ptr_add, array, crash isolation |
+| `cffi_nif_SUITE` | 20 | load, call, void return, all primitive types, ptr arithmetic, bytes I/O, typedef, enum, struct, union, nested struct, arrays, scoped alloc, callbacks, varargs, bounds checks, use after free, callback after free or server death |
+| `cffi_port_SUITE` | 12 | load/close, call, alloc/rw, struct via ptr_add, array, crash isolation, strings, pointers read back, library stdout, bad arguments, concurrent callers, owner exit |
 | `cffi_va_SUITE` | 7 | NIF varargs (int/float/string/multi), port varargs (int/float/string) |
 
 ---
@@ -310,4 +325,5 @@ table owner is a persistent process.
 - **Callbacks in port mode** — not yet implemented (requires a duplex protocol).
 - **Variadic callbacks** — `cffi_callback` does not support variadic C signatures.
 - **Windows** — not tested; the Makefile and rebar port_env only cover Linux/macOS.
-- **Closures are not re-entrant** — each `cffi_callback` closure instance serialises calls through a single Erlang process.
+- **Closures are serialised** — each `cffi_callback` closure instance answers calls through a single Erlang process.
+- **No bounds checks in port mode** — a bad pointer crashes the port subprocess (the VM survives).

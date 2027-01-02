@@ -4,21 +4,27 @@
  * Resource types:
  *   cffi_lib   dlopen handle (GC → dlclose)
  *   cffi_ptr   void* wrapper (owned → GC free; borrowed → no-op)
+ *              An owned pointer is the root of its allocation and knows its
+ *              size. A pointer derived from it (ptr_add) keeps the root alive
+ *              and is checked against the root's bounds and freed flag, so a
+ *              stale or out-of-range access fails as an error. Pointers that
+ *              come from C have no known size and are not checked.
  *              May hold a "parent" reference to an cffi_cb keeping it alive.
- *   cffi_cb    libffi closure + pthread sync state (GC → ffi_closure_free)
+ *   cffi_cb    libffi closure (GC → ffi_closure_free)
+ *   cffi_call  one pending C→Erlang callback invocation
  *
  * Callback protocol (C→Erlang):
  *   1. cffi_nif:callback_new(RetType, ArgTypes, ServerPid)
  *        → {ok, {CbHandle :: resource, FuncPtr :: resource}}
  *   2. When C calls FuncPtr, the trampoline:
  *        a. marshals C args → Erlang terms
- *        b. sends {cffi_callback, CbId :: uint64, ArgList} to ServerPid
- *        c. blocks on pthread condvar
+ *        b. makes a cffi_call resource that monitors ServerPid
+ *        c. sends {cffi_callback, Call :: resource, ArgList} to ServerPid
+ *        d. blocks until the call is answered or ServerPid goes down
  *   3. Server process calls Fun(Args...) and replies via:
- *        cffi_nif:callback_return(CbId, RetVal)
- *   4. Trampoline wakes, fills C return buffer, returns to C.
- *
- * Limitation: callbacks are not re-entrant per closure instance.
+ *        cffi_nif:callback_return(Call, RetVal)
+ *   4. Trampoline wakes, fills C return buffer, returns to C. If the server
+ *      is dead or dies before answering, the C caller gets a zero return.
  */
 
 #include <erl_nif.h>
@@ -38,6 +44,7 @@
 static ErlNifResourceType *g_lib_rtype = NULL;
 static ErlNifResourceType *g_ptr_rtype = NULL;
 static ErlNifResourceType *g_cb_rtype  = NULL;
+static ErlNifResourceType *g_call_rtype = NULL;
 
 /* Library handle */
 typedef struct {
@@ -45,10 +52,12 @@ typedef struct {
 } cffi_lib_t;
 
 /* Generic C pointer, optionally owning a "parent" cffi_cb resource */
-typedef struct {
+typedef struct cffi_ptr_s {
     void  *ptr;
     int    owned;    /* 1 → free on GC; 0 → borrowed */
-    size_t size;
+    int    freed;    /* 1 → this allocation was freed by mem_free */
+    size_t size;     /* owned: allocation size; otherwise 0 (unknown) */
+    struct cffi_ptr_s *root; /* derived pointer: the owned allocation, kept */
     void  *parent;   /* if non-NULL: an cffi_cb_t* kept alive via enif_keep_resource */
 } cffi_ptr_t;
 
@@ -66,13 +75,23 @@ typedef struct {
 
     /* Erlang callback server process */
     ErlNifPid       server_pid;
+} cffi_cb_t;
 
-    /* Synchronization: C trampoline blocks until Erlang replies */
+/* One pending callback invocation: the trampoline blocks on it until the
+   server answers through callback_return or the server goes down. */
+typedef struct {
     pthread_mutex_t lock;
     pthread_cond_t  cond;
-    int             waiting;    /* 1 = trampoline is blocked */
+    int             done;       /* 1 = answered or aborted */
+    int             ret_tid;
     uint8_t         ret_buf[16];/* return value written by callback_return */
-} cffi_cb_t;
+    ErlNifMonitor   mon;
+} cffi_call_t;
+
+/* The env of the NIF call running on this thread, for enif_send and
+   enif_monitor_process from a callback trampoline. NULL on a thread that
+   ERTS didn't create (a callback from a C library's own thread). */
+static _Thread_local ErlNifEnv *tls_env = NULL;
 
 /* =========================================================
  * Destructors
@@ -88,6 +107,7 @@ static void ptr_dtor(ErlNifEnv *env, void *obj) {
     (void)env;
     cffi_ptr_t *p = (cffi_ptr_t *)obj;
     if (p->owned && p->ptr) { free(p->ptr); p->ptr = NULL; p->owned = 0; }
+    if (p->root)            { enif_release_resource(p->root); p->root = NULL; }
     if (p->parent)          { enif_release_resource(p->parent); p->parent = NULL; }
 }
 
@@ -97,8 +117,27 @@ static void cb_dtor(ErlNifEnv *env, void *obj) {
     if (cb->closure) { ffi_closure_free(cb->closure); cb->closure = NULL; }
     free(cb->arg_types);
     free(cb->arg_tids);
-    pthread_mutex_destroy(&cb->lock);
-    pthread_cond_destroy(&cb->cond);
+}
+
+static void call_dtor(ErlNifEnv *env, void *obj) {
+    (void)env;
+    cffi_call_t *c = (cffi_call_t *)obj;
+    pthread_mutex_destroy(&c->lock);
+    pthread_cond_destroy(&c->cond);
+}
+
+/* The callback server went down: release the trampoline waiting on it. */
+static void call_down(ErlNifEnv *env, void *obj, ErlNifPid *pid,
+                      ErlNifMonitor *mon) {
+    (void)env; (void)pid; (void)mon;
+    cffi_call_t *c = (cffi_call_t *)obj;
+    pthread_mutex_lock(&c->lock);
+    if (!c->done) {
+        memset(c->ret_buf, 0, sizeof(c->ret_buf));
+        c->done = 1;
+        pthread_cond_signal(&c->cond);
+    }
+    pthread_mutex_unlock(&c->lock);
 }
 
 /* =========================================================
@@ -112,7 +151,7 @@ static ERL_NIF_TERM am_int32, am_uint32, am_int64, am_uint64;
 static ERL_NIF_TERM am_float, am_double, am_pointer, am_string;
 static ERL_NIF_TERM am_not_found, am_bad_type, am_ffi_error;
 static ERL_NIF_TERM am_not_owner, am_alloc_failed, am_library_closed;
-static ERL_NIF_TERM am_bad_nfixed;
+static ERL_NIF_TERM am_bad_nfixed, am_freed, am_out_of_bounds;
 static ERL_NIF_TERM am_cffi_callback;   /* message tag for callbacks */
 
 #define MK_ATOM(n_) am_##n_ = enif_make_atom(env, #n_)
@@ -130,6 +169,8 @@ static void init_atoms(ErlNifEnv *env) {
     am_bad_type       = enif_make_atom(env, "bad_type");
     am_ffi_error      = enif_make_atom(env, "ffi_error");
     am_bad_nfixed     = enif_make_atom(env, "bad_nfixed");
+    am_freed          = enif_make_atom(env, "freed");
+    am_out_of_bounds  = enif_make_atom(env, "out_of_bounds");
     am_not_owner      = enif_make_atom(env, "not_owner");
     am_alloc_failed   = enif_make_atom(env, "alloc_failed");
     am_library_closed = enif_make_atom(env, "library_closed");
@@ -208,6 +249,40 @@ static size_t tid_size(cffi_tid t) {
 }
 
 /* =========================================================
+ * Pointer checks
+ * ========================================================= */
+
+/* The allocation a pointer belongs to, or NULL if its size is unknown. */
+static cffi_ptr_t *ptr_root(cffi_ptr_t *p) {
+    if (p->root) return p->root;
+    return p->size ? p : NULL;
+}
+
+/* Bytes that may be accessed at p, or SIZE_MAX if unknown. Sets *err and
+   returns 0 if p is null, freed or outside its allocation. */
+static size_t ptr_avail(cffi_ptr_t *p, ERL_NIF_TERM *err) {
+    cffi_ptr_t *r = ptr_root(p);
+    if (p->freed || (r && r->freed)) { *err = am_freed; return 0; }
+    if (!p->ptr) { *err = am_null; return 0; }
+    if (!r) return SIZE_MAX;
+    uintptr_t base = (uintptr_t)r->ptr, at = (uintptr_t)p->ptr;
+    if (at < base || at - base >= r->size) { *err = am_out_of_bounds; return 0; }
+    return r->size - (size_t)(at - base);
+}
+
+/* p->ptr if n bytes at it may be accessed, else NULL with *err set. */
+static void *ptr_check(cffi_ptr_t *p, size_t n, ERL_NIF_TERM *err) {
+    size_t avail = ptr_avail(p, err);
+    if (!avail) return NULL;
+    if (n > avail) { *err = am_out_of_bounds; return NULL; }
+    return p->ptr;
+}
+
+static ERL_NIF_TERM err_tuple(ErlNifEnv *env, ERL_NIF_TERM reason) {
+    return enif_make_tuple2(env, am_error, reason);
+}
+
+/* =========================================================
  * Marshaling
  * ========================================================= */
 
@@ -267,6 +342,7 @@ static int marshal_arg(ErlNifEnv *env, cffi_tid tid,
     case T_POINTER:
         if (enif_is_identical(val, am_null)) { *(void **)dst = NULL; return 0; }
         if (!enif_get_resource(env, val, g_ptr_rtype, (void **)&p)) return -1;
+        if (p->freed || (p->root && p->root->freed)) return -1;
         *(void **)dst = p->ptr;                return 0;
     case T_STRING:
         if (enif_is_identical(val, am_null)) { *(void **)dst = NULL; return 0; }
@@ -307,7 +383,8 @@ static ERL_NIF_TERM marshal_ret(ErlNifEnv *env, cffi_tid tid, void *src) {
         if (!raw) return am_null;
         res = enif_alloc_resource(g_ptr_rtype, sizeof(cffi_ptr_t));
         if (!res) return am_null;
-        res->ptr = raw; res->owned = 0; res->size = 0; res->parent = NULL;
+        memset(res, 0, sizeof(*res));
+        res->ptr = raw;
         ERL_NIF_TERM t = enif_make_resource(env, res);
         enif_release_resource(res);
         return t;
@@ -450,7 +527,9 @@ static ERL_NIF_TERM nif_call(ErlNifEnv *env, int argc,
           goto cleanup;
       }
       uint8_t ret_buf[16] = {0};
+      ErlNifEnv *saved_env = tls_env; tls_env = env;
       ffi_call(&cif, FFI_FN(fn_ptr), ret_buf, nargs ? arg_vals : NULL);
+      tls_env = saved_env;
       result = enif_make_tuple2(env, am_ok, marshal_ret(env, ret_tid, ret_buf));
     }
 
@@ -572,7 +651,9 @@ static ERL_NIF_TERM nif_call_va(ErlNifEnv *env, int argc,
           goto va_cleanup;
       }
       uint8_t ret_buf[16] = {0};
+      ErlNifEnv *saved_env = tls_env; tls_env = env;
       ffi_call(&cif, FFI_FN(fn_ptr), ret_buf, arg_vals);
+      tls_env = saved_env;
       result = enif_make_tuple2(env, am_ok, marshal_ret(env, ret_tid, ret_buf));
     }
 
@@ -599,12 +680,13 @@ static ERL_NIF_TERM nif_mem_alloc(ErlNifEnv *env, int argc,
 
     p = enif_alloc_resource(g_ptr_rtype, sizeof(cffi_ptr_t));
     if (!p) return enif_make_tuple2(env, am_error, am_alloc_failed);
+    memset(p, 0, sizeof(*p));
     p->ptr = calloc(1, (size_t)size);
     if (!p->ptr) {
         enif_release_resource(p);
         return enif_make_tuple2(env, am_error, am_alloc_failed);
     }
-    p->owned = 1; p->size = (size_t)size; p->parent = NULL;
+    p->owned = 1; p->size = (size_t)size;
 
     ERL_NIF_TERM res = enif_make_resource(env, p);
     enif_release_resource(p);
@@ -620,8 +702,10 @@ static ERL_NIF_TERM nif_mem_free(ErlNifEnv *env, int argc,
     if (argc != 1) return enif_make_badarg(env);
     if (!enif_get_resource(env, argv[0], g_ptr_rtype, (void **)&p))
         return enif_make_badarg(env);
+    if (p->freed) return err_tuple(env, am_freed);
     if (!p->owned) return enif_make_tuple2(env, am_error, am_not_owner);
     if (p->ptr) { free(p->ptr); p->ptr = NULL; p->owned = 0; }
+    p->freed = 1;
     return am_ok;
 }
 
@@ -639,14 +723,32 @@ static ERL_NIF_TERM nif_mem_read(ErlNifEnv *env, int argc,
     if (argc != 2) return enif_make_badarg(env);
     if (!enif_get_resource(env, argv[0], g_ptr_rtype, (void **)&p))
         return enif_make_badarg(env);
-    if (!p->ptr) return enif_make_tuple2(env, am_error, am_null);
 
     tid = atom_to_tid(argv[1]);
     if (tid == T_UNKNOWN || tid == T_VOID)
         return enif_make_tuple2(env, am_error,
             enif_make_tuple2(env, am_bad_type, argv[1]));
 
-    void *src = (tid == T_STRING) ? (void *)&p->ptr : p->ptr;
+    ERL_NIF_TERM err;
+    if (tid == T_STRING) {
+        /* The string is the bytes at p, up to a NUL inside the allocation. */
+        size_t avail = ptr_avail(p, &err);
+        if (!avail) return err_tuple(env, err);
+        const char *s = p->ptr;
+        size_t len;
+        if (avail == SIZE_MAX) {
+            len = strlen(s);
+        } else {
+            const char *nul = memchr(s, '\0', avail);
+            if (!nul) return err_tuple(env, am_out_of_bounds);
+            len = (size_t)(nul - s);
+        }
+        ERL_NIF_TERM bin;
+        memcpy(enif_make_new_binary(env, len, &bin), s, len);
+        return bin;
+    }
+    void *src = ptr_check(p, tid_size(tid), &err);
+    if (!src) return err_tuple(env, err);
     return marshal_ret(env, tid, src);
 }
 
@@ -661,7 +763,6 @@ static ERL_NIF_TERM nif_mem_write(ErlNifEnv *env, int argc,
     if (argc != 3) return enif_make_badarg(env);
     if (!enif_get_resource(env, argv[0], g_ptr_rtype, (void **)&p))
         return enif_make_badarg(env);
-    if (!p->ptr) return enif_make_tuple2(env, am_error, am_null);
 
     tid = atom_to_tid(argv[1]);
     if (tid == T_UNKNOWN || tid == T_VOID)
@@ -669,12 +770,14 @@ static ERL_NIF_TERM nif_mem_write(ErlNifEnv *env, int argc,
             enif_make_tuple2(env, am_bad_type, argv[1]));
 
     ERL_NIF_TERM val = argv[2];
+    ERL_NIF_TERM err;
 
     if (tid == T_STRING) {
         ErlNifBinary bin;
         if (!enif_inspect_iolist_as_binary(env, val, &bin))
             return enif_make_badarg(env);
-        if (p->size > 0 && bin.size + 1 > p->size)
+        if (!ptr_avail(p, &err)) return err_tuple(env, err);
+        if (!ptr_check(p, bin.size + 1, &err))
             return enif_make_tuple2(env, am_error,
                 enif_make_atom(env, "buffer_overflow"));
         memcpy(p->ptr, bin.data, bin.size);
@@ -690,8 +793,11 @@ static ERL_NIF_TERM nif_mem_write(ErlNifEnv *env, int argc,
             cffi_ptr_t *src_p;
             if (!enif_get_resource(env, val, g_ptr_rtype, (void **)&src_p))
                 return enif_make_badarg(env);
+            if (src_p->freed || (src_p->root && src_p->root->freed))
+                return err_tuple(env, am_freed);
             raw = src_p->ptr;
         }
+        if (!ptr_check(p, sizeof(void *), &err)) return err_tuple(env, err);
         memcpy(p->ptr, &raw, sizeof(void *));
         return am_ok;
     }
@@ -702,6 +808,7 @@ static ERL_NIF_TERM nif_mem_write(ErlNifEnv *env, int argc,
         return enif_make_tuple2(env, am_error,
             enif_make_tuple2(env, am_bad_type, val));
     if (str_buf) free(str_buf);
+    if (!ptr_check(p, tid_size(tid), &err)) return err_tuple(env, err);
     memcpy(p->ptr, buf, tid_size(tid));
     return am_ok;
 }
@@ -721,7 +828,8 @@ static ERL_NIF_TERM nif_mem_read_bytes(ErlNifEnv *env, int argc,
         return enif_make_badarg(env);
     if (!enif_get_uint64(env, argv[1], &size) || size == 0)
         return enif_make_badarg(env);
-    if (!p->ptr) return enif_make_tuple2(env, am_error, am_null);
+    ERL_NIF_TERM err;
+    if (!ptr_check(p, (size_t)size, &err)) return err_tuple(env, err);
 
     data = enif_make_new_binary(env, (size_t)size, &bin_term);
     memcpy(data, p->ptr, (size_t)size);
@@ -738,7 +846,9 @@ static ERL_NIF_TERM nif_mem_write_bytes(ErlNifEnv *env, int argc,
         return enif_make_badarg(env);
     if (!enif_inspect_binary(env, argv[1], &bin))
         return enif_make_badarg(env);
-    if (!p->ptr) return enif_make_tuple2(env, am_error, am_null);
+    if (bin.size == 0) return am_ok;
+    ERL_NIF_TERM err;
+    if (!ptr_check(p, bin.size, &err)) return err_tuple(env, err);
 
     memcpy(p->ptr, bin.data, bin.size);
     return am_ok;
@@ -757,14 +867,17 @@ static ERL_NIF_TERM nif_ptr_add(ErlNifEnv *env, int argc,
         return enif_make_badarg(env);
     if (!enif_get_int64(env, argv[1], &offset))
         return enif_make_badarg(env);
+    cffi_ptr_t *root = ptr_root(p);
+    if (p->freed || (root && root->freed)) return err_tuple(env, am_freed);
     if (!p->ptr) return enif_make_tuple2(env, am_error, am_null);
 
     newp = enif_alloc_resource(g_ptr_rtype, sizeof(cffi_ptr_t));
     if (!newp) return enif_make_tuple2(env, am_error, am_alloc_failed);
-    newp->ptr    = (uint8_t *)p->ptr + offset;
-    newp->owned  = 0;
-    newp->size   = 0;
-    newp->parent = NULL;
+    memset(newp, 0, sizeof(*newp));
+    /* Integer arithmetic: the result may lie outside the allocation; it is
+       checked when it is used. */
+    newp->ptr = (void *)((uintptr_t)p->ptr + (uintptr_t)offset);
+    if (root) { newp->root = root; enif_keep_resource(root); }
 
     ERL_NIF_TERM res = enif_make_resource(env, newp);
     enif_release_resource(newp);
@@ -776,7 +889,7 @@ static ERL_NIF_TERM nif_ptr_null(ErlNifEnv *env, int argc,
     (void)argc; (void)argv;
     cffi_ptr_t *p = enif_alloc_resource(g_ptr_rtype, sizeof(cffi_ptr_t));
     if (!p) return enif_make_tuple2(env, am_error, am_alloc_failed);
-    p->ptr = NULL; p->owned = 0; p->size = 0; p->parent = NULL;
+    memset(p, 0, sizeof(*p));
     ERL_NIF_TERM res = enif_make_resource(env, p);
     enif_release_resource(p);
     return res;
@@ -805,49 +918,76 @@ static ERL_NIF_TERM nif_type_size(ErlNifEnv *env, int argc,
 /* =========================================================
  * Callback: trampoline (called by C code via the function pointer)
  *
- * Runs in whatever thread made the C call (typically a dirty NIF thread).
- * Sends {cffi_callback, CbId, [Arg...]} to the server process,
- * then blocks until callback_return is called.
+ * Runs in whatever thread made the C call: a dirty NIF thread during
+ * cffi:call, or a thread of the C library's own.
+ * Sends {cffi_callback, Call, [Arg...]} to the server process, then blocks
+ * until callback_return answers Call or the server goes down.
  * ========================================================= */
+
+/* Store a callback result the way libffi wants it: integers narrower than
+   a register are widened to a full ffi_arg. */
+static void store_ret(cffi_tid tid, void *ret, const uint8_t *buf) {
+    ffi_arg v;
+    switch (tid) {
+    case T_VOID:   return;
+    case T_BOOL: case T_UINT8: v = (ffi_arg)*(const uint8_t  *)buf; break;
+    case T_INT8:   v = (ffi_arg)(ffi_sarg)*(const int8_t   *)buf; break;
+    case T_UINT16: v = (ffi_arg)*(const uint16_t *)buf; break;
+    case T_INT16:  v = (ffi_arg)(ffi_sarg)*(const int16_t  *)buf; break;
+    case T_UINT32:
+        if (sizeof(ffi_arg) <= 4) { memcpy(ret, buf, 4); return; }
+        v = (ffi_arg)*(const uint32_t *)buf; break;
+    case T_INT32:
+        if (sizeof(ffi_arg) <= 4) { memcpy(ret, buf, 4); return; }
+        v = (ffi_arg)(ffi_sarg)*(const int32_t *)buf; break;
+    default:
+        memcpy(ret, buf, tid_size(tid));
+        return;
+    }
+    memcpy(ret, &v, sizeof(v));
+}
+
 static void callback_trampoline(ffi_cif *cif, void *ret,
                                  void **args, void *user_data) {
     cffi_cb_t *cb = (cffi_cb_t *)user_data;
+    ErlNifEnv *caller_env = tls_env;
+    uint8_t zero[16] = {0};
     (void)cif;
 
-    /* Build Erlang arg list in a fresh message env */
-    ErlNifEnv *msg_env = enif_alloc_env();
+    cffi_call_t *call = enif_alloc_resource(g_call_rtype, sizeof(cffi_call_t));
+    if (!call) { store_ret((cffi_tid)cb->ret_tid, ret, zero); return; }
+    memset(call, 0, sizeof(*call));
+    pthread_mutex_init(&call->lock, NULL);
+    pthread_cond_init(&call->cond, NULL);
+    call->ret_tid = cb->ret_tid;
 
+    /* A dead server can't answer: return zero at once. */
+    if (enif_monitor_process(caller_env, call, &cb->server_pid, &call->mon) != 0) {
+        enif_release_resource(call);
+        store_ret((cffi_tid)cb->ret_tid, ret, zero);
+        return;
+    }
+
+    ErlNifEnv *msg_env = enif_alloc_env();
     ERL_NIF_TERM arg_list = enif_make_list(msg_env, 0);
     for (int i = (int)cb->nargs - 1; i >= 0; i--) {
         ERL_NIF_TERM t = marshal_ret(msg_env, (cffi_tid)cb->arg_tids[i], args[i]);
         arg_list = enif_make_list_cell(msg_env, t, arg_list);
     }
-
-    /* CbId is the raw pointer as uint64 — used by callback_return to find us */
-    uint64_t cb_id = (uint64_t)(uintptr_t)cb;
     ERL_NIF_TERM msg = enif_make_tuple3(msg_env,
-        am_cffi_callback,
-        enif_make_uint64(msg_env, cb_id),
-        arg_list);
-
-    /* Lock, mark waiting, send message */
-    pthread_mutex_lock(&cb->lock);
-    cb->waiting = 1;
-    memset(cb->ret_buf, 0, sizeof(cb->ret_buf));
-
-    /* enif_send with NULL env is valid from non-scheduler threads */
-    enif_send(NULL, &cb->server_pid, msg_env, msg);
+        am_cffi_callback, enif_make_resource(msg_env, call), arg_list);
+    int sent = enif_send(caller_env, &cb->server_pid, msg_env, msg);
     enif_free_env(msg_env);
 
-    /* Block until callback_return signals us */
-    while (cb->waiting)
-        pthread_cond_wait(&cb->cond, &cb->lock);
+    pthread_mutex_lock(&call->lock);
+    if (!sent) call->done = 1;          /* ret_buf is still zero */
+    while (!call->done)
+        pthread_cond_wait(&call->cond, &call->lock);
+    store_ret((cffi_tid)call->ret_tid, ret, call->ret_buf);
+    pthread_mutex_unlock(&call->lock);
 
-    /* Copy return value into C's return buffer */
-    size_t rsz = tid_size((cffi_tid)cb->ret_tid);
-    if (rsz > 0) memcpy(ret, cb->ret_buf, rsz);
-
-    pthread_mutex_unlock(&cb->lock);
+    enif_demonitor_process(caller_env, call, &call->mon);
+    enif_release_resource(call);
 }
 
 /* =========================================================
@@ -882,8 +1022,6 @@ static ERL_NIF_TERM nif_callback_new(ErlNifEnv *env, int argc,
     cb->ret_tid    = (int)ret_tid;
     cb->nargs      = nargs;
     cb->server_pid = pid;
-    pthread_mutex_init(&cb->lock, NULL);
-    pthread_cond_init(&cb->cond, NULL);
 
     cb->arg_types = nargs ? malloc(nargs * sizeof(ffi_type *)) : NULL;
     cb->arg_tids  = nargs ? malloc(nargs * sizeof(int))        : NULL;
@@ -921,9 +1059,8 @@ static ERL_NIF_TERM nif_callback_new(ErlNifEnv *env, int argc,
      */
     ptr_res = enif_alloc_resource(g_ptr_rtype, sizeof(cffi_ptr_t));
     if (!ptr_res) goto fail;
+    memset(ptr_res, 0, sizeof(*ptr_res));
     ptr_res->ptr    = cb->code_ptr;
-    ptr_res->owned  = 0;
-    ptr_res->size   = 0;
     ptr_res->parent = cb;
     enif_keep_resource(cb);   /* bump ref count for the parent link */
 
@@ -938,42 +1075,44 @@ static ERL_NIF_TERM nif_callback_new(ErlNifEnv *env, int argc,
 fail:
     if (ptr_res) enif_release_resource(ptr_res);
     if (cb) {
-        if (cb->closure) ffi_closure_free(cb->closure);
-        free(cb->arg_types); free(cb->arg_tids);
-        pthread_mutex_destroy(&cb->lock);
-        pthread_cond_destroy(&cb->cond);
-        enif_release_resource(cb);
+        enif_release_resource(cb);   /* cb_dtor frees closure and arrays */
     }
     return enif_make_tuple2(env, am_error, am_alloc_failed);
 }
 
 /* =========================================================
  * NIF: callback_return/2
- *   callback_return(CbId :: uint64, RetVal) -> ok
+ *   callback_return(Call, RetVal) -> ok | {error, Reason}
  *   Called by the Erlang callback server to unblock the C trampoline.
+ *   Call is the resource from the {cffi_callback, Call, Args} message.
  * ========================================================= */
 static ERL_NIF_TERM nif_callback_return(ErlNifEnv *env, int argc,
                                          const ERL_NIF_TERM argv[]) {
-    ErlNifUInt64 cb_id;
-    cffi_cb_t *cb;
+    cffi_call_t *call;
     char *str_buf = NULL;
+    uint8_t buf[16] = {0};
 
     if (argc != 2) return enif_make_badarg(env);
-    if (!enif_get_uint64(env, argv[0], &cb_id)) return enif_make_badarg(env);
+    if (!enif_get_resource(env, argv[0], g_call_rtype, (void **)&call))
+        return enif_make_badarg(env);
 
-    cb = (cffi_cb_t *)(uintptr_t)cb_id;
+    /* A bad value leaves the zero default, so C always gets an answer. */
+    int bad = call->ret_tid != T_VOID &&
+        marshal_arg(env, (cffi_tid)call->ret_tid, argv[1], buf, &str_buf) != 0;
+    /* A string result would dangle once we return: C gets NULL instead. */
+    if (str_buf) { free(str_buf); memset(buf, 0, sizeof(buf)); }
 
-    pthread_mutex_lock(&cb->lock);
+    pthread_mutex_lock(&call->lock);
+    int was_done = call->done;
+    if (!was_done) {
+        memcpy(call->ret_buf, buf, sizeof(buf));
+        call->done = 1;
+        pthread_cond_signal(&call->cond);
+    }
+    pthread_mutex_unlock(&call->lock);
 
-    memset(cb->ret_buf, 0, sizeof(cb->ret_buf));
-    /* Ignore marshal errors — just leave ret_buf zeroed (safe default) */
-    marshal_arg(env, (cffi_tid)cb->ret_tid, argv[1], cb->ret_buf, &str_buf);
-    if (str_buf) free(str_buf);
-
-    cb->waiting = 0;
-    pthread_cond_signal(&cb->cond);
-    pthread_mutex_unlock(&cb->lock);
-
+    if (was_done) return err_tuple(env, enif_make_atom(env, "already_returned"));
+    if (bad) return err_tuple(env, enif_make_tuple2(env, am_bad_type, argv[1]));
     return am_ok;
 }
 
@@ -1017,6 +1156,11 @@ static int on_load(ErlNifEnv *env, void **priv, ERL_NIF_TERM info) {
     g_cb_rtype  = enif_open_resource_type(env, NULL, "cffi_cb",  cb_dtor,
                       ERL_NIF_RT_CREATE | ERL_NIF_RT_TAKEOVER, NULL);
     if (!g_cb_rtype) return -1;
+
+    { ErlNifResourceTypeInit init = { call_dtor, NULL, call_down, 0, NULL };
+      g_call_rtype = enif_open_resource_type_x(env, "cffi_call", &init,
+                      ERL_NIF_RT_CREATE | ERL_NIF_RT_TAKEOVER, NULL);
+      if (!g_call_rtype) return -1; }
 
     return 0;
 }

@@ -22,10 +22,15 @@
 %%   cffi_callback:free(Cb).
 %%
 %% Notes:
-%%   - Callbacks are NOT re-entrant per closure instance.
+%%   - One server process runs Fun, so calls from several C threads are
+%%     answered one at a time.
 %%   - The server process is linked to the calling process.
 %%   - Errors in Fun default to returning 0; the call continues.
-%%   - Do not call free/1 while C code may still invoke the closure.
+%%   - After free/1 (or once the server has died) the closure still exists
+%%     but returns 0 at once. It is released when CbHandle and FuncPtr are
+%%     both garbage; C must not call it after that.
+%%   - Fun must not make a C call that calls back into the same closure
+%%     (the server is busy running Fun and would never answer).
 
 -module(cffi_callback).
 
@@ -72,8 +77,8 @@ free({_Handle, _FuncPtr, ServerPid}) ->
 %% -------------------------------------------------------------------------
 %% Internal: callback server process
 %%
-%% Receives  : {cffi_callback, CbId, ArgList}
-%% Replies   : cffi_nif:callback_return(CbId, RetVal)  (unblocks C trampoline)
+%% Receives  : {cffi_callback, Call, ArgList}
+%% Replies   : cffi_nif:callback_return(Call, RetVal)  (unblocks C trampoline)
 %% -------------------------------------------------------------------------
 
 server_init(Fun, _Parent) ->
@@ -81,17 +86,21 @@ server_init(Fun, _Parent) ->
 
 server_loop(Fun) ->
     receive
-        {cffi_callback, CbId, Args} ->
+        {cffi_callback, Call, Args} ->
             Ret = try
                 erlang:apply(Fun, Args)
             catch
                 Class:Reason ->
-                    error_logger:warning_msg(
-                        "cffi_callback: Fun raised ~p:~p, returning 0~n",
-                        [Class, Reason]),
+                    logger:warning("cffi_callback: Fun raised ~p:~p, returning 0",
+                                   [Class, Reason]),
                     0
             end,
-            cffi_nif:callback_return(CbId, Ret),
+            case cffi_nif:callback_return(Call, Ret) of
+                ok -> ok;
+                {error, Why} ->
+                    logger:warning("cffi_callback: bad return value ~p (~p), "
+                                   "returning 0", [Ret, Why])
+            end,
             server_loop(Fun);
         stop ->
             ok
