@@ -13,16 +13,19 @@
 %% The transform generates:
 %%
 %%   (1) A private '$cffi_lib$'/0 function that loads the library lazily
-%%       via persistent_term on first call.
+%%       and keeps it in persistent_term.
 %%
-%%   (2) One public wrapper function per -cffi_fun:
+%%   (2) A private '$cffi_fn$'/5 that binds each function (cffi:bind/5) on
+%%       its first call and keeps the bound function in persistent_term.
+%%
+%%   (3) One public wrapper function per -cffi_fun:
 %%         sqrt(Arg0) ->
-%%             case cffi:call('$cffi_lib$'(), "sqrt", double, [{double, Arg0}]) of
+%%             case cffi:call_fn('$cffi_fn$'(...), [Arg0]) of
 %%                 {ok, R} -> R;
 %%                 {error, E} -> error(E)
 %%             end.
 %%
-%%   (3) An -export attribute covering all generated functions.
+%%   (4) An -export attribute covering all generated functions.
 %%
 %% Attribute formats:
 %%
@@ -31,12 +34,18 @@
 %%
 %%   -cffi_fun({FuncName, RetType, [ArgType]}).
 %%     FuncName : atom — used as both Erlang name and C symbol
-%%     RetType  : type atom (void | int32 | double | pointer | ...)
-%%     [ArgType]: list of type atoms
+%%     RetType  : any cffi type spec (void | int32 | {ptr, T} | my_struct ...)
+%%     [ArgType]: list of type specs
 %%
 %%   -cffi_fun({{ErlName, "c_name"}, RetType, [ArgType]}).
 %%     ErlName  : atom for the Erlang function
 %%     "c_name" : C symbol to look up via dlsym
+%%
+%%   -cffi_fun({Name, RetType, [ArgType], Opts}).
+%%     Opts     : cffi:bind/5 options, e.g. [{scheduler, dirty_io}]
+%%
+%% Registered types (structs, enums, typedefs) must be defined before the
+%% first call, not at compile time.
 
 -module(cffi_transform).
 -export([parse_transform/2]).
@@ -63,11 +72,15 @@ transform(Forms, LibPath, RawSpecs) ->
     %% Strip cffi_* module attributes
     Clean = [F || F <- Forms, not is_cffi_attr(F)],
 
-    %% Generate new forms
-    Generated =
-        gen_exports(Specs) ++
-        gen_lib_loader(ModName, LibPath) ++
-        [gen_fun_wrapper(S) || S <- Specs],
+    %% Generate new forms, each at the line of the attribute it comes from
+    LibLine = attr_line(cffi_lib, Forms),
+    Generated = case Specs of
+        [] -> [];
+        _  -> [form(export_text(Specs), LibLine),
+               form(lib_loader_text(ModName, LibPath), LibLine),
+               form(fn_binder_text(ModName), LibLine)] ++
+              [form(wrapper_text(S), Line) || {Line, S} <- Specs]
+    end,
 
     insert_before_funs(Clean, Generated).
 
@@ -87,8 +100,15 @@ find_attr(Name, Forms) ->
         []      -> undefined
     end.
 
+attr_line(Name, Forms) ->
+    case [A || {attribute, A, N, _} <- Forms, N =:= Name] of
+        [A | _] -> erl_anno:line(A);
+        []      -> 0
+    end.
+
+%% Each spec with the line of its attribute.
 find_all_attr(Name, Forms) ->
-    [V || {attribute, _, N, V} <- Forms, N =:= Name].
+    [{erl_anno:line(A), V} || {attribute, A, N, V} <- Forms, N =:= Name].
 
 is_cffi_attr({attribute, _, cffi_lib, _}) -> true;
 is_cffi_attr({attribute, _, cffi_fun, _}) -> true;
@@ -97,111 +117,71 @@ is_cffi_attr(_) -> false.
 %% -------------------------------------------------------------------------
 %% Fun spec parsing
 %%
-%% Returns {ErlName :: atom, CName :: string, RetType :: atom, ArgTypes :: [atom]}
+%% Returns {Line, {ErlName, CName, RetType, ArgTypes, Opts}}
 %% -------------------------------------------------------------------------
 
-parse_fun_spec({Name, Ret, Args}) when is_atom(Name) ->
-    {Name, atom_to_list(Name), Ret, Args};
-parse_fun_spec({{ErlName, CName}, Ret, Args})
-  when is_atom(ErlName), is_list(CName) ->
-    {ErlName, CName, Ret, Args}.
+parse_fun_spec({Line, {Name, Ret, Args}}) ->
+    parse_fun_spec({Line, {Name, Ret, Args, []}});
+parse_fun_spec({Line, {Name, Ret, Args, Opts}})
+  when is_atom(Name), is_list(Args), is_list(Opts) ->
+    {Line, {Name, atom_to_list(Name), Ret, Args, Opts}};
+parse_fun_spec({Line, {{ErlName, CName}, Ret, Args, Opts}})
+  when is_atom(ErlName), is_list(CName), is_list(Args), is_list(Opts) ->
+    {Line, {ErlName, CName, Ret, Args, Opts}};
+parse_fun_spec({Line, Bad}) ->
+    error({cffi_transform, {bad_cffi_fun, Line, Bad}}).
 
 %% -------------------------------------------------------------------------
-%% Code generation (produces Erlang AST forms)
+%% Code generation: source text, parsed at the attribute's line
 %% -------------------------------------------------------------------------
 
-%% Line 0 for all generated code (standard practice for transforms)
--define(L, 0).
+%% The text goes on one line, so everything in the form is at Line.
+form(Text, Line) ->
+    OneLine = [case C of $\n -> $\s; _ -> C end || C <- lists:flatten(Text)],
+    {ok, Tokens, _} = erl_scan:string(OneLine, Line),
+    {ok, Form} = erl_parse:parse_form(Tokens),
+    Form.
 
-gen_exports(Specs) ->
-    Exports = [{ErlName, length(ArgTypes)}
-               || {ErlName, _CName, _Ret, ArgTypes} <- Specs],
-    case Exports of
-        [] -> [];
-        _  -> [attr(export, Exports)]
-    end.
+export_text(Specs) ->
+    Exports = [io_lib:format("~w/~w", [ErlName, length(Args)])
+               || {_, {ErlName, _, _, Args, _}} <- Specs],
+    ["-export([", lists:join(", ", Exports), "])."].
 
-%% Generate:
-%%   '$cffi_lib$'() ->
-%%       case persistent_term:get({cffi_lib, ModName}, undefined) of
-%%           {Lib_} -> Lib_;
-%%           undefined ->
-%%               {ok, Lib_} = cffi:load(LibPath),
-%%               persistent_term:put({cffi_lib, ModName}, {Lib_}),
-%%               Lib_
-%%       end.
-gen_lib_loader(ModName, LibPath) ->
-    Key = tup([atm(cffi_lib), atm(ModName)]),
+lib_loader_text(ModName, LibPath) ->
+    io_lib:format(
+        "'$cffi_lib$'() ->\n"
+        "    case persistent_term:get({cffi_lib, ~w}, undefined) of\n"
+        "        undefined ->\n"
+        "            {ok, Lib} = cffi:load(~w),\n"
+        "            persistent_term:put({cffi_lib, ~w}, Lib),\n"
+        "            Lib;\n"
+        "        Lib -> Lib\n"
+        "    end.", [ModName, LibPath, ModName]).
 
-    LoadedClause = clause(
-        [tup([var('Lib_')])],
-        [var('Lib_')]),
+fn_binder_text(ModName) ->
+    io_lib:format(
+        "'$cffi_fn$'(Key, CName, Ret, Args, Opts) ->\n"
+        "    case persistent_term:get({cffi_fn, ~w, Key}, undefined) of\n"
+        "        undefined ->\n"
+        "            case cffi:bind('$cffi_lib$'(), CName, Ret, Args, Opts) of\n"
+        "                {ok, Fn} -> persistent_term:put({cffi_fn, ~w, Key}, Fn), Fn;\n"
+        "                {error, E} -> erlang:error(E)\n"
+        "            end;\n"
+        "        Fn -> Fn\n"
+        "    end.", [ModName, ModName]).
 
-    UndefClause = clause(
-        [atm(undefined)],
-        [match(tup([atm(ok), var('Lib_')]),
-               rcall(cffi, load, [str(LibPath)])),
-         rcall(persistent_term, put, [Key, tup([var('Lib_')])]),
-         var('Lib_')]),
-
-    Body = [{'case', ?L,
-             rcall(persistent_term, get, [Key, atm(undefined)]),
-             [LoadedClause, UndefClause]}],
-
-    [func('$cffi_lib$', 0, [clause([], Body)])].
-
-%% Generate wrapper function for one -cffi_fun spec:
-%%   FuncName(Arg0, Arg1, ...) ->
-%%       case cffi:call('$cffi_lib$'(), "c_name", RetType,
-%%                      [{T0, Arg0}, {T1, Arg1}, ...]) of
-%%           {ok, R_} -> R_;
-%%           {error, E_} -> error(E_)
-%%       end.
-gen_fun_wrapper({ErlName, CName, RetType, ArgTypes}) ->
-    Arity  = length(ArgTypes),
-    ArgVars = [var(arg_var(I)) || I <- lists:seq(0, Arity - 1)],
-    ArgPairs = mk_list([tup([atm(T), var(arg_var(I))])
-                        || {T, I} <- lists:zip(ArgTypes, lists:seq(0, Arity - 1))]),
-    CallExpr = rcall(cffi, call,
-                     [lcall('$cffi_lib$', []),
-                      str(CName),
-                      atm(RetType),
-                      ArgPairs]),
-    OkClause  = clause([tup([atm(ok),    var('R_')])], [var('R_')]),
-    ErrClause = clause([tup([atm(error), var('E_')])],
-                       [rcall(erlang, error, [var('E_')])]),
-    Body = [{'case', ?L, CallExpr, [OkClause, ErrClause]}],
-    func(ErlName, Arity, [clause(ArgVars, Body)]).
-
-arg_var(I) -> list_to_atom("Arg" ++ integer_to_list(I)).
-
-%% -------------------------------------------------------------------------
-%% AST construction helpers
-%% -------------------------------------------------------------------------
-
-atm(A)        -> {atom,    ?L, A}.
-var(N)        -> {var,     ?L, N}.
-str(S)        -> {string,  ?L, S}.
-tup(Es)       -> {tuple,   ?L, Es}.
-match(P, E)   -> {match,   ?L, P, E}.
-
-mk_list([])      -> {nil, ?L};
-mk_list([H | T]) -> {cons, ?L, H, mk_list(T)}.
-
-lcall(F, Args) ->
-    {call, ?L, atm(F), Args}.
-
-rcall(M, F, Args) ->
-    {call, ?L, {remote, ?L, atm(M), atm(F)}, Args}.
-
-clause(Pats, Body) ->
-    {clause, ?L, Pats, [], Body}.
-
-func(Name, Arity, Clauses) ->
-    {function, ?L, Name, Arity, Clauses}.
-
-attr(Name, Value) ->
-    {attribute, ?L, Name, Value}.
+%% The key changes with the spec, so a reloaded module with a new
+%% signature binds afresh.
+wrapper_text({ErlName, CName, Ret, Args, Opts} = Spec) ->
+    Vars = ["Arg" ++ integer_to_list(I) || I <- lists:seq(0, length(Args) - 1)],
+    VarList = lists:join(", ", Vars),
+    Key = {ErlName, erlang:phash2(Spec)},
+    io_lib:format(
+        "~w(~s) ->\n"
+        "    case cffi:call_fn('$cffi_fn$'(~w, ~w, ~w, ~w, ~w), [~s]) of\n"
+        "        {ok, R} -> R;\n"
+        "        {error, E} -> erlang:error(E)\n"
+        "    end.", [ErlName, VarList, Key, CName, Ret, Args, Opts, VarList]).
 
 %% -------------------------------------------------------------------------
 %% Insert generated forms before the first function definition

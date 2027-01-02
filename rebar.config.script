@@ -1,6 +1,22 @@
 % Auto-detect libffi include path on each platform.
 % On macOS, ffi.h lives inside the Xcode/CLT SDK under usr/include/ffi/.
-% On Linux, pkg-config or the hard-coded fallback in rebar.config already covers it.
+% On Linux, ask pkg-config, as the Makefile does; without it, assume the
+% headers are on the default include path.
+
+PkgConfig = fun(Args, Default) ->
+    case os:find_executable("pkg-config") of
+        false -> Default;
+        _ ->
+            Out = os:cmd("pkg-config " ++ Args ++ " libffi 2>/dev/null; echo \" $?\""),
+            case lists:reverse(string:tokens(Out, " \n")) of
+                ["0" | Rev] -> " " ++ string:join(lists:reverse(Rev), " ");
+                _           -> Default
+            end
+    end
+end,
+
+LinuxFFICFlags = PkgConfig("--cflags", ""),
+LinuxFFILibs   = PkgConfig("--libs", " -lffi"),
 
 DarwinFFIInclude =
     case os:type() of
@@ -28,6 +44,8 @@ DarwinFFIInclude =
 PortEnv = proplists:get_value(port_env, CONFIG, []),
 NewPortEnv = lists:map(fun
     ({"darwin", "CFLAGS", Val}) -> {"darwin", "CFLAGS", Val ++ DarwinFFIInclude};
+    ({"linux", "CFLAGS", Val})  -> {"linux", "CFLAGS", Val ++ LinuxFFICFlags};
+    ({"linux", "LDFLAGS", Val}) -> {"linux", "LDFLAGS", Val ++ LinuxFFILibs};
     (Other) -> Other
 end, PortEnv),
 

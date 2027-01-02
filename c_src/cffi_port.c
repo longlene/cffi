@@ -12,8 +12,8 @@
  *   1  LOAD_LIB     payload: <<PathLen:16, Path:PathLen>>
  *                   ok:      <<Handle:64>>
  *   2  CALL         payload: <<Handle:64, NameLen:16, Name:NameLen,
- *                              RetType:8, Nargs:16, {ArgType:8, ArgVal}...>>
- *                   ok:      <<RetType:8, RetVal>>
+ *                              RetType, Nargs:16, {ArgType, ArgVal}...>>
+ *                   ok:      <<RetCode:8, RetVal>>
  *   3  ALLOC        payload: <<Size:64>>
  *                   ok:      <<Addr:64>>
  *   4  FREE         payload: <<Addr:64>>
@@ -27,16 +27,20 @@
  *   8  WRITE_BYTES  payload: <<Addr:64, Size:32, Data:Size/bytes>>
  *                   ok:      (empty)
  *   9  CALL_VA      payload: <<Handle:64, NameLen:16, Name:NameLen,
- *                              RetType:8, NFixed:16, Nargs:16, {ArgType:8, ArgVal}...>>
- *                   ok:      <<RetType:8, RetVal>>
- *                   NFixed: number of fixed (non-variadic) args (C default promotions
- *                           applied to variadic args by the Erlang side).
+ *                              RetType, NFixed:16, Nargs:16, {ArgType, ArgVal}...>>
+ *                   ok:      <<RetCode:8, RetVal>>
+ *                   NFixed: number of fixed (non-variadic) args; variadic args
+ *                           get C's default promotions here.
  *
  * Type codes (same in Erlang and C):
  *   0=void  1=int8  2=uint8  3=int16  4=uint16  5=int32  6=uint32
  *   7=int64 8=uint64 9=float 10=double 11=pointer 12=string 13=bool
+ *   14=struct, by value, only in CALL/CALL_VA types:
+ *      <<14:8, NMembers:16, MemberType...>> (members may be structs)
  *
  * String arg encoding: <<Len:32, Data:Len>> (0xFFFFFFFF = NULL pointer)
+ * Struct arg encoding: <<Len:32, Bytes:Len>>, Len = the struct's size
+ * Struct result: <<14:8, Addr:64>>, a malloc'd copy the caller frees
  *
  * Pointer values are uint64 addresses in this process's address space.
  * A crash (SIGSEGV etc.) terminates this process only — the BEAM VM survives.
@@ -82,6 +86,7 @@
 #define PT_POINTER 11
 #define PT_STRING  12
 #define PT_BOOL    13
+#define PT_STRUCT  14
 
 #define STATUS_OK  0
 #define STATUS_ERR 1
@@ -338,7 +343,7 @@ static void op_load_lib(uint32_t seq, rbuf *r) {
 
     dlerror();
     void *handle = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
-    if (!handle) { send_error(seq, dlerror() ?: "dlopen failed"); return; }
+    if (!handle) { const char *e = dlerror(); send_error(seq, e ? e : "dlopen failed"); return; }
 
     wbuf b; wb_init(&b);
     wb_u32(&b, seq); wb_u8(&b, STATUS_OK);
@@ -346,120 +351,194 @@ static void op_load_lib(uint32_t seq, rbuf *r) {
     wb_send(&b); wb_free(&b);
 }
 
-static void op_call(uint32_t seq, rbuf *r) {
+/* A parsed type: t is the type code, ft libffi's type. */
+typedef struct { uint8_t t; ffi_type *ft; } ptype;
+
+/* Struct ffi_types built for one call, freed together. */
+typedef struct tblock { struct tblock *next; ffi_type type; ffi_type *elems[]; } tblock;
+
+static void arena_free(tblock **a) {
+    while (*a) { tblock *n = (*a)->next; free(*a); *a = n; }
+}
+
+/* Read a type from the request. Returns 0, or -1 for a bad one. */
+static int rb_type(rbuf *r, tblock **arena, ptype *out, int depth) {
+    uint8_t t = rb_u8(r);
+    if (!r->ok) return -1;
+    if (t != PT_STRUCT) {
+        out->t = t; out->ft = pt_to_ffi(t);
+        return out->ft ? 0 : -1;
+    }
+    uint16_t n = rb_u16(r);
+    if (!r->ok || n == 0 || depth >= 16) return -1;
+    tblock *b = calloc(1, sizeof(tblock) + ((size_t)n + 1) * sizeof(ffi_type *));
+    if (!b) return -1;
+    b->next = *arena; *arena = b;
+    b->type.type = FFI_TYPE_STRUCT;
+    b->type.elements = b->elems;
+    for (unsigned i = 0; i < n; i++) {
+        ptype e;
+        if (rb_type(r, arena, &e, depth + 1) != 0 || e.t == PT_VOID) return -1;
+        b->elems[i] = e.ft;
+    }
+    out->t = PT_STRUCT; out->ft = &b->type;
+    return 0;
+}
+
+static size_t round16(size_t n) { return (n + 15) & ~(size_t)15; }
+
+/* libffi returns integers narrower than a register as a full ffi_arg. */
+static void *ret_value(uint8_t t, void *buf, uint8_t *tmp) {
+    ffi_arg v;
+    size_t sz = pt_size(t);
+    int is_int = t == PT_BOOL || (t >= PT_INT8 && t <= PT_UINT32);
+    if (!is_int || sz >= sizeof(ffi_arg)) return buf;
+    memcpy(&v, buf, sizeof(v));
+    switch (t) {
+    case PT_BOOL: case PT_UINT8: *(uint8_t  *)tmp = (uint8_t)v;  break;
+    case PT_INT8:   *(int8_t   *)tmp = (int8_t)v;   break;
+    case PT_UINT16: *(uint16_t *)tmp = (uint16_t)v; break;
+    case PT_INT16:  *(int16_t  *)tmp = (int16_t)v;  break;
+    case PT_UINT32: *(uint32_t *)tmp = (uint32_t)v; break;
+    case PT_INT32:  *(int32_t  *)tmp = (int32_t)v;  break;
+    }
+    return tmp;
+}
+
+/* CALL and CALL_VA */
+static void do_call(uint32_t seq, rbuf *r, int variadic) {
     uint64_t lib_handle = rb_u64(r);
     uint16_t fn_len     = rb_u16(r);
     const uint8_t *fn_bytes = rb_bytes(r, fn_len);
-    uint8_t  ret_type   = rb_u8(r);
-    uint16_t nargs      = rb_u16(r);
+    tblock *arena = NULL;
+    ptype ret;
+    ptype *types = NULL;
+    ffi_type **ftypes = NULL;
+    void **vals = NULL;
+    char **strs = NULL;
+    uint8_t *store = NULL, *rbuf_ = NULL;
+    uint16_t nargs = 0, nfixed = 0;
 
     if (!r->ok) { send_error(seq, "bad request"); return; }
+    if (rb_type(r, &arena, &ret, 0) != 0) { send_error(seq, "bad return type"); goto out; }
+    if (variadic) nfixed = rb_u16(r);
+    nargs = rb_u16(r);
+    if (!r->ok) { send_error(seq, "bad request"); goto out; }
+    if (variadic && (nfixed < 1 || nfixed > nargs)) { send_error(seq, "bad nfixed"); goto out; }
 
     char fn_name[512];
-    if (fn_len >= sizeof(fn_name)) { send_error(seq, "name too long"); return; }
+    if (fn_len >= sizeof(fn_name)) { send_error(seq, "name too long"); goto out; }
     memcpy(fn_name, fn_bytes, fn_len); fn_name[fn_len] = '\0';
 
-    void *lib = (void *)(uintptr_t)lib_handle;
     dlerror();
-    void *fn = dlsym(lib, fn_name);
-    if (!fn) { send_error(seq, dlerror() ?: "symbol not found"); return; }
+    void *fn = dlsym((void *)(uintptr_t)lib_handle, fn_name);
+    if (!fn) { const char *e = dlerror(); send_error(seq, e ? e : "symbol not found"); goto out; }
 
-    ffi_type **arg_types = nargs ? malloc(nargs * sizeof(ffi_type *)) : NULL;
-    void     **arg_vals  = nargs ? malloc(nargs * sizeof(void *))     : NULL;
-    uint8_t   *val_store = nargs ? calloc(nargs, 8)                   : NULL;
-    char     **str_bufs  = nargs ? calloc(nargs, sizeof(char *))      : NULL;
+    types  = calloc(nargs + 1, sizeof(ptype));
+    ftypes = calloc(nargs + 1, sizeof(ffi_type *));
+    vals   = calloc(nargs + 1, sizeof(void *));
+    strs   = calloc(nargs + 1, sizeof(char *));
+    if (!types || !ftypes || !vals || !strs) { send_error(seq, "alloc failed"); goto out; }
+
+    /* Each argument: its type, then its value. Values go in a buffer sized
+       once all types are known, so read them into place in a second pass. */
+    const uint8_t *args_start = r->p; size_t args_rem = r->rem;
+    size_t total = 0;
+    for (unsigned i = 0; i < nargs; i++) {
+        ptype t;
+        if (rb_type(r, &arena, &t, 0) != 0 || t.t == PT_VOID) {
+            send_error(seq, "bad arg type"); goto out;
+        }
+        uint8_t wire = t.t;              /* the value is encoded as sent */
+        if (variadic && i >= nfixed) {   /* C default argument promotions */
+            if (t.t == PT_FLOAT) t.t = PT_DOUBLE;
+            else if (t.t == PT_BOOL || t.t == PT_INT8 || t.t == PT_INT16) t.t = PT_INT32;
+            else if (t.t == PT_UINT8 || t.t == PT_UINT16) t.t = PT_UINT32;
+            if (t.t != PT_STRUCT) t.ft = pt_to_ffi(t.t);
+        }
+        types[i] = t; ftypes[i] = t.ft;
+        /* skip the value */
+        if (wire == PT_STRING || wire == PT_STRUCT) {
+            uint32_t len = rb_u32(r);
+            if (len != 0xFFFFFFFFu) rb_bytes(r, len);
+        } else {
+            rb_bytes(r, wire == PT_BOOL ? 1 : pt_size(wire));
+        }
+        if (!r->ok) { send_error(seq, "bad request"); goto out; }
+    }
+
+    ffi_cif cif;
+    ffi_status st = variadic
+        ? ffi_prep_cif_var(&cif, FFI_DEFAULT_ABI, nfixed, nargs, ret.ft, ftypes)
+        : ffi_prep_cif(&cif, FFI_DEFAULT_ABI, nargs, ret.ft, nargs ? ftypes : NULL);
+    if (st != FFI_OK) { send_error(seq, "ffi_prep_cif failed"); goto out; }
 
     for (unsigned i = 0; i < nargs; i++) {
-        uint8_t atype = rb_u8(r);
-        arg_types[i]  = pt_to_ffi(atype);
-        arg_vals[i]   = &val_store[i * 8];
-        if (!rb_typed_arg(r, atype, arg_vals[i], &str_bufs[i])) {
-            send_error(seq, "bad arg encoding");
-            goto call_cleanup;
+        size_t sz = types[i].t == PT_STRUCT ? types[i].ft->size : 8;
+        total += round16(sz > 8 ? sz : 8);
+    }
+    size_t rsz = ret.t == PT_STRUCT ? ret.ft->size : 0;
+    if (rsz < 2 * sizeof(ffi_arg)) rsz = 2 * sizeof(ffi_arg);
+    store = calloc(1, total + 16);
+    rbuf_ = calloc(1, round16(rsz));
+    if (!store || !rbuf_) { send_error(seq, "alloc failed"); goto out; }
+
+    rb_init(r, args_start, args_rem);
+    size_t off = 0;
+    for (unsigned i = 0; i < nargs; i++) {
+        ptype skip;
+        rb_type(r, &arena, &skip, 0);       /* parsed above; rebuilds a copy */
+        vals[i] = store + off;
+        size_t sz = types[i].t == PT_STRUCT ? types[i].ft->size : 8;
+        off += round16(sz > 8 ? sz : 8);
+        uint8_t wire = skip.t;              /* the value is encoded as sent */
+        if (types[i].t == PT_STRUCT) {
+            uint32_t len = rb_u32(r);
+            const uint8_t *bytes = rb_bytes(r, len);
+            if (!r->ok || len != types[i].ft->size) { send_error(seq, "bad struct size"); goto out; }
+            memcpy(vals[i], bytes, len);
+        } else if (wire != types[i].t) {
+            /* promoted variadic argument: read as sent, store promoted */
+            uint8_t tmp[8] = {0};
+            char *unused = NULL;
+            if (!rb_typed_arg(r, wire, tmp, &unused)) { send_error(seq, "bad arg encoding"); goto out; }
+            switch (wire) {
+            case PT_FLOAT:  *(double *)vals[i] = *(float *)tmp; break;
+            case PT_BOOL: case PT_UINT8: *(uint32_t *)vals[i] = *(uint8_t *)tmp; break;
+            case PT_UINT16: *(uint32_t *)vals[i] = *(uint16_t *)tmp; break;
+            case PT_INT8:   *(int32_t *)vals[i] = *(int8_t *)tmp; break;
+            case PT_INT16:  *(int32_t *)vals[i] = *(int16_t *)tmp; break;
+            }
+        } else if (!rb_typed_arg(r, wire, vals[i], &strs[i])) {
+            send_error(seq, "bad arg encoding"); goto out;
         }
     }
-    if (!r->ok) { send_error(seq, "bad request"); goto call_cleanup; }
+
+    ffi_call(&cif, FFI_FN(fn), rbuf_, nargs ? vals : NULL);
 
     {
-        ffi_cif cif;
-        ffi_status st = ffi_prep_cif(&cif, FFI_DEFAULT_ABI, nargs,
-                                      pt_to_ffi(ret_type),
-                                      nargs ? arg_types : NULL);
-        if (st != FFI_OK) { send_error(seq, "ffi_prep_cif failed"); goto call_cleanup; }
-
-        uint8_t ret_buf[16] = {0};
-        ffi_call(&cif, FFI_FN(fn), ret_buf, nargs ? arg_vals : NULL);
-
         wbuf b; wb_init(&b);
         wb_u32(&b, seq); wb_u8(&b, STATUS_OK);
-        wb_u8(&b, ret_type);
-        wb_typed(&b, ret_type, ret_buf);
+        wb_u8(&b, ret.t);
+        if (ret.t == PT_STRUCT) {
+            void *copy = malloc(ret.ft->size);
+            if (copy) memcpy(copy, rbuf_, ret.ft->size);
+            wb_u64(&b, (uint64_t)(uintptr_t)copy);
+        } else {
+            uint8_t tmp[8];
+            wb_typed(&b, ret.t, ret_value(ret.t, rbuf_, tmp));
+        }
         wb_send(&b); wb_free(&b);
     }
 
-call_cleanup:
-    if (str_bufs) { for (unsigned i = 0; i < nargs; i++) free(str_bufs[i]); free(str_bufs); }
-    free(arg_types); free(arg_vals); free(val_store);
+out:
+    if (strs) { for (unsigned i = 0; i < nargs; i++) free(strs[i]); }
+    free(types); free(ftypes); free(vals); free(strs); free(store); free(rbuf_);
+    arena_free(&arena);
 }
 
-static void op_call_va(uint32_t seq, rbuf *r) {
-    uint64_t lib_handle = rb_u64(r);
-    uint16_t fn_len     = rb_u16(r);
-    const uint8_t *fn_bytes = rb_bytes(r, fn_len);
-    uint8_t  ret_type   = rb_u8(r);
-    uint16_t nfixed     = rb_u16(r);
-    uint16_t nargs      = rb_u16(r);
-
-    if (!r->ok) { send_error(seq, "bad request"); return; }
-    if (nfixed < 1 || nfixed > nargs) { send_error(seq, "bad nfixed"); return; }
-
-    char fn_name[512];
-    if (fn_len >= sizeof(fn_name)) { send_error(seq, "name too long"); return; }
-    memcpy(fn_name, fn_bytes, fn_len); fn_name[fn_len] = '\0';
-
-    void *lib = (void *)(uintptr_t)lib_handle;
-    dlerror();
-    void *fn = dlsym(lib, fn_name);
-    if (!fn) { send_error(seq, dlerror() ?: "symbol not found"); return; }
-
-    ffi_type **arg_types = malloc(nargs * sizeof(ffi_type *));
-    void     **arg_vals  = malloc(nargs * sizeof(void *));
-    uint8_t   *val_store = calloc(nargs, 8);
-    char     **str_bufs  = calloc(nargs, sizeof(char *));
-
-    for (unsigned i = 0; i < nargs; i++) {
-        uint8_t atype = rb_u8(r);
-        /* C default argument promotions for variadic args */
-        if (i >= nfixed && atype == PT_FLOAT) atype = PT_DOUBLE;
-        arg_types[i]  = pt_to_ffi(atype);
-        arg_vals[i]   = &val_store[i * 8];
-        if (!rb_typed_arg(r, atype, arg_vals[i], &str_bufs[i])) {
-            send_error(seq, "bad arg encoding");
-            goto va_cleanup;
-        }
-    }
-    if (!r->ok) { send_error(seq, "bad request"); goto va_cleanup; }
-
-    {
-        ffi_cif cif;
-        ffi_status st = ffi_prep_cif_var(&cif, FFI_DEFAULT_ABI, nfixed, nargs,
-                                          pt_to_ffi(ret_type), arg_types);
-        if (st != FFI_OK) { send_error(seq, "ffi_prep_cif_var failed"); goto va_cleanup; }
-
-        uint8_t ret_buf[16] = {0};
-        ffi_call(&cif, FFI_FN(fn), ret_buf, arg_vals);
-
-        wbuf b; wb_init(&b);
-        wb_u32(&b, seq); wb_u8(&b, STATUS_OK);
-        wb_u8(&b, ret_type);
-        wb_typed(&b, ret_type, ret_buf);
-        wb_send(&b); wb_free(&b);
-    }
-
-va_cleanup:
-    if (str_bufs) { for (unsigned i = 0; i < nargs; i++) free(str_bufs[i]); free(str_bufs); }
-    free(arg_types); free(arg_vals); free(val_store);
-}
+static void op_call(uint32_t seq, rbuf *r)    { do_call(seq, r, 0); }
+static void op_call_va(uint32_t seq, rbuf *r) { do_call(seq, r, 1); }
 
 static void op_alloc(uint32_t seq, rbuf *r) {
     uint64_t size = rb_u64(r);

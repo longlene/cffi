@@ -49,7 +49,7 @@
 %% ArgTypes : list of type atoms for the C argument types
 %% Fun      : fun/N where N = length(ArgTypes); receives Erlang-marshaled args
 -spec new(atom(), [atom()], function()) -> {ok, callback()} | {error, term()}.
-new(RetType, ArgTypes, Fun) ->
+new(RetType, ArgTypes, Fun) when is_function(Fun, length(ArgTypes)) ->
     Parent = self(),
     %% Spawn a linked server; link ensures it dies when the caller dies.
     ServerPid = spawn_link(fun() -> server_init(Fun, Parent) end),
@@ -59,7 +59,9 @@ new(RetType, ArgTypes, Fun) ->
         {error, _} = Err ->
             exit(ServerPid, kill),
             Err
-    end.
+    end;
+new(_RetType, ArgTypes, Fun) ->
+    error({cffi, {bad_arity, length(ArgTypes), Fun}}).
 
 %% func_ptr(Cb) -> cffi_ptr()
 %% Extract the function pointer resource for passing to C via cffi:call/4.

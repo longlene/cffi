@@ -8,7 +8,8 @@
 all() ->
     [t_load, t_sqrt, t_alloc_rw, t_struct_rw, t_array, t_crash_isolation,
      t_string_rw, t_read_pointer, t_library_stdout, t_bad_arg,
-     t_concurrent, t_owner_exit].
+     t_concurrent, t_owner_exit, t_struct_by_value, t_nested_and_arrays,
+     t_bind, t_errors, t_foreign_pointer].
 
 init_per_suite(Config) ->
     Config.
@@ -190,6 +191,92 @@ t_owner_exit(_Config) ->
     receive {'DOWN', Ref, process, Pid, _} -> ok
     after 5000 -> ct:fail(server_outlived_owner)
     end.
+
+%% -------------------------------------------------------------------------
+%% t_struct_by_value: div_t div(int, int); char *inet_ntoa(struct in_addr)
+%% -------------------------------------------------------------------------
+t_struct_by_value(_Config) ->
+    {ok, Lib} = cffi_port:load(libname(libc)),
+    cffi_type:defcstruct(div_t, [{quot, int}, {'rem', int}]),
+    {ok, D} = cffi_port:call(Lib, "div", div_t, [{int, 17}, {int, 5}]),
+    #{quot := 3, 'rem' := 2} = cffi_port:struct_to_map(D, div_t),
+    ok = cffi_port:free(D),
+    cffi_type:defcstruct(in_addr, [{s_addr, uint32}]),
+    <<Addr:32/native>> = <<127, 0, 0, 1>>,
+    {ok, <<"127.0.0.1">>} = cffi_port:call(Lib, "inet_ntoa", string,
+                                           [{in_addr, #{s_addr => Addr}}]),
+    {ok, <<"10.0.0.2">>} = cffi_port:call(Lib, "inet_ntoa", string,
+                                          [{in_addr, <<10, 0, 0, 2>>}]),
+    P = cffi_port:alloc_struct(Lib, in_addr),
+    ok = cffi_port:write(P, in_addr, #{s_addr => Addr}),
+    {ok, <<"127.0.0.1">>} = cffi_port:call(Lib, "inet_ntoa", string, [{in_addr, P}]),
+    ok = cffi_port:close(Lib).
+
+%% -------------------------------------------------------------------------
+%% t_nested_and_arrays: struct_to_map/map_to_struct with nesting and arrays
+%% -------------------------------------------------------------------------
+t_nested_and_arrays(_Config) ->
+    {ok, Lib} = cffi_port:load(libname(libm)),
+    cffi_type:defcstruct(pt, [{x, double}, {y, double}]),
+    cffi_type:defcstruct(poly, [{n, int32}, {pts, {array, pt, 2}}, {tags, {array, uint8, 3}}]),
+    P = cffi_port:alloc_struct(Lib, poly),
+    M = #{n => 2, pts => [#{x => 1.0, y => 2.0}, #{x => 3.0, y => 4.0}], tags => [7, 8, 9]},
+    ok = cffi_port:map_to_struct(P, poly, M),
+    M = cffi_port:struct_to_map(P, poly),
+    Pts = cffi_port:struct_read(P, poly, pts),
+    #{x := 3.0} = cffi_port:struct_to_map(cffi_port:array_ptr(Pts, pt, 1), pt),
+    ok = cffi_port:close(Lib).
+
+%% -------------------------------------------------------------------------
+%% t_bind: bind/call_fn in port mode
+%% -------------------------------------------------------------------------
+t_bind(_Config) ->
+    {ok, Lib} = cffi_port:load(libname(libm)),
+    {ok, Sqrt} = cffi_port:bind(Lib, "sqrt", double, [double]),
+    {ok, 3.0} = cffi_port:call_fn(Sqrt, [9.0]),
+    {error, {bad_arity, 1, 0}} = cffi_port:call_fn(Sqrt, []),
+    ok = cffi_port:close(Lib),
+    {ok, Libc} = cffi_port:load(libname(libc)),
+    Buf = cffi_port:alloc(Libc, 32),
+    {ok, Snp} = cffi_port:bind(Libc, "snprintf", int, [pointer, size_t, string, int, float],
+                               [{variadic, 3}]),
+    {ok, 6} = cffi_port:call_fn(Snp, [Buf, 32, "%d %.1f", 42, 2.5]),
+    <<"42 2.5">> = cffi_port:read(Buf, string),
+    ok = cffi_port:close(Libc).
+
+%% -------------------------------------------------------------------------
+%% t_errors: memory errors raise {cffi, _}; strings with NUL are refused
+%% -------------------------------------------------------------------------
+t_errors(_Config) ->
+    {ok, Lib} = cffi_port:load(libname(libc)),
+    null = cerr(fun() -> cffi_port:read(cffi_port:null(Lib), int32) end),
+    null = cerr(fun() -> cffi_port:free(cffi_port:null(Lib)) end),
+    true = cffi_port:is_null(null),
+    {ok, null} = cffi_port:call(Lib, "getenv", pointer, [{string, <<"CFFI_SURELY_UNSET">>}]),
+    {bad_value, string, _} = cerr(fun() ->
+        cffi_port:call(Lib, "strlen", size_t, [{string, <<"a", 0, "b">>}])
+    end),
+    {ok, 3} = cffi_port:call(Lib, "strlen", size_t, [{string, <<"abc">>}]),
+    ok = cffi_port:close(Lib).
+
+%% -------------------------------------------------------------------------
+%% t_foreign_pointer: a pointer of one library's process can't be passed
+%% to another's
+%% -------------------------------------------------------------------------
+t_foreign_pointer(_Config) ->
+    {ok, A} = cffi_port:load(libname(libc)),
+    {ok, B} = cffi_port:load(libname(libc)),
+    P = cffi_port:alloc(A, 8),
+    ok = cffi_port:write(P, string, <<"hi">>),
+    {ok, 2} = cffi_port:call(A, "strlen", size_t, [{pointer, P}]),
+    {foreign_pointer, P} = cerr(fun() ->
+        cffi_port:call(B, "strlen", size_t, [{pointer, P}])
+    end),
+    ok = cffi_port:close(A),
+    ok = cffi_port:close(B).
+
+cerr(F) ->
+    try F() of R -> {returned, R} catch error:{cffi, Reason} -> Reason end.
 
 raises(F) ->
     try F() of _ -> false catch error:_ -> true end.

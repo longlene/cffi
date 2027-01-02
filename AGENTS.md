@@ -38,6 +38,9 @@ It needs libffi: `libffi-dev` on Linux, Homebrew's on macOS.
   memory: a bad pointer from Erlang fails as an error, never a segfault.
 - **Memory a resource owns is freed by its GC hook,** not by the caller
   remembering to free it.
+- **One error convention.** `call`, `call_va`, `bind` and `call_fn` return
+  `{error, Reason}`; memory functions and bad type specs raise
+  `{cffi, Reason}`, in both modes.
 - **Platforms:** Linux and macOS are built and tested; Windows isn't.
   Keep `rebar.config.script` and the Makefile working on both.
 - **It's public:** no private hosts, paths or names in code, docs or
